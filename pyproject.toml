@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hy-coverage"
+version = "0.1.0"
+description = "Cache-independent coverage.py plugin for Hy source files with branch coverage"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["coverage>=7.6", "hy>=1.3"]
+
+[project.urls]
+Homepage = "https://github.com/norci/hy-coverage"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["hy_coverage"]
