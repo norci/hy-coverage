@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hy-coverage"
-version = "0.1.0"
+version = "0.1.2"
 description = "Cache-independent coverage.py plugin for Hy source files with branch coverage"
 readme = "README.md"
 requires-python = ">=3.10"
