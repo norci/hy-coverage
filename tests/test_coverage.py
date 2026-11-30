@@ -9,6 +9,8 @@ import pytest
 
 pytest.importorskip("coverage")
 
+from coverage import CoverageData
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -55,10 +57,7 @@ def _write_project(tmp_path):
         "import hy\nimport sample\nsample.runtime()\n", encoding="utf-8"
     )
     (tmp_path / ".coveragerc").write_text(
-        "[run]\n"
-        "core = ctrace\n"
-        "plugins = hy_coverage\n"
-        "source = .\n",
+        "[run]\ncore = ctrace\nplugins = hy_coverage\nsource = .\n",
         encoding="utf-8",
     )
     return {
@@ -79,15 +78,9 @@ def _write_branch_project(tmp_path):
 (print (choose True))
 """
     (tmp_path / "sample.hy").write_text(source, encoding="utf-8")
-    (tmp_path / "run.py").write_text(
-        "import hy\nimport sample\n", encoding="utf-8"
-    )
+    (tmp_path / "run.py").write_text("import hy\nimport sample\n", encoding="utf-8")
     (tmp_path / ".coveragerc").write_text(
-        "[run]\n"
-        "branch = true\n"
-        "core = ctrace\n"
-        "plugins = hy_coverage\n"
-        "source = .\n",
+        "[run]\nbranch = true\ncore = ctrace\nplugins = hy_coverage\nsource = .\n",
         encoding="utf-8",
     )
     return {
@@ -97,13 +90,17 @@ def _write_branch_project(tmp_path):
     }
 
 
-def _run_coverage(tmp_path, label, clear_cache):
+def _data_file(tmp_path, label):
+    return tmp_path / f".coverage-{label}"
+
+
+def _coverage_json(tmp_path, label, clear_cache):
     if clear_cache:
         shutil.rmtree(tmp_path / "__pycache__", ignore_errors=True)
 
     env = os.environ.copy()
     env["PYTHONPATH"] = _python_path(tmp_path)
-    env["COVERAGE_FILE"] = str(tmp_path / f".coverage-{label}")
+    env["COVERAGE_FILE"] = str(_data_file(tmp_path, label))
     rcfile = str(tmp_path / ".coveragerc")
     report_path = tmp_path / f"report-{label}.json"
 
@@ -113,6 +110,7 @@ def _run_coverage(tmp_path, label, clear_cache):
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert run.returncode == 0, run.stdout + run.stderr
 
@@ -130,10 +128,15 @@ def _run_coverage(tmp_path, label, clear_cache):
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert report.returncode == 0, report.stdout + report.stderr
 
-    data = json.loads(report_path.read_text(encoding="utf-8"))
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+def _run_coverage(tmp_path, label, clear_cache):
+    data = _coverage_json(tmp_path, label, clear_cache)
     filename = next(name for name in data["files"] if name.endswith("sample.hy"))
     return data["files"][filename]
 
@@ -151,6 +154,7 @@ def _run_plain(tmp_path):
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert list((tmp_path / "__pycache__").glob("sample*.pyc"))
@@ -181,6 +185,32 @@ def test_hy_branch_coverage_reports_unexecuted_branch(tmp_path):
     assert [markers["if"], markers["false"]] in report["missing_branches"]
 
 
+def test_entry_and_exit_arcs_of_a_function_are_covered(tmp_path):
+    # 函数不能从第 1 行起头, 否则 -co_firstlineno 恰为 -1, 写成 -1 的实现也能撞对;
+    # 函数里必须有分支, 否则出入弧不进分母, 缺陷不显形。
+    source = """
+(defn choose [x]
+  (if x
+    (+ x 1)
+    (- x 1)))
+
+(print (choose True))
+(print (choose False))
+"""
+    (tmp_path / "sample.hy").write_text(source, encoding="utf-8")
+    (tmp_path / "run.py").write_text("import hy\nimport sample\n", encoding="utf-8")
+    (tmp_path / ".coveragerc").write_text(
+        "[run]\nbranch = true\ncore = ctrace\nplugins = hy_coverage\nsource = .\n",
+        encoding="utf-8",
+    )
+
+    report = _run_coverage(tmp_path, "entry", clear_cache=True)
+
+    assert report["summary"]["num_branches"] > 0
+    assert report["missing_branches"] == []
+    assert report["summary"]["percent_covered"] == 100
+
+
 def test_reporter_ignores_bytecode_lines_without_line_numbers(tmp_path):
     source = """(defclass C []
   (defn __init__ [self] (setv self.x 1))  ; marker-init
@@ -191,10 +221,7 @@ def test_reporter_ignores_bytecode_lines_without_line_numbers(tmp_path):
         "import hy\nimport sample\nsample.C()\n", encoding="utf-8"
     )
     (tmp_path / ".coveragerc").write_text(
-        "[run]\n"
-        "core = ctrace\n"
-        "plugins = hy_coverage\n"
-        "source = .\n",
+        "[run]\ncore = ctrace\nplugins = hy_coverage\nsource = .\n",
         encoding="utf-8",
     )
     report = _run_coverage(tmp_path, "class", clear_cache=True)
@@ -204,6 +231,79 @@ def test_reporter_ignores_bytecode_lines_without_line_numbers(tmp_path):
         _line(source, "marker-get"),
     }
     assert _denominator(report) == expected
+
+
+def test_compile_time_lines_use_a_key_not_a_context(tmp_path):
+    _write_project(tmp_path)
+    _coverage_json(tmp_path, "context", clear_cache=True)
+
+    data = CoverageData(str(_data_file(tmp_path, "context")), read_only=True)
+    data.read()
+
+    assert data.measured_contexts() == {""}
+    assert [key for key in data.measured_files() if key.endswith("::compile-time")]
+
+
+def test_omitted_hy_file_is_not_measured(tmp_path):
+    source = """(defn used []
+  (+ 1 2))  ; marker-used
+"""
+    omitted = """(defn unused []
+  (+ 3 4))  ; marker-omitted
+"""
+    (tmp_path / "sample.hy").write_text(source, encoding="utf-8")
+    (tmp_path / "extra.hy").write_text(omitted, encoding="utf-8")
+    (tmp_path / "run.py").write_text(
+        "import hy\nimport extra\nimport sample\nsample.used()\n", encoding="utf-8"
+    )
+    (tmp_path / ".coveragerc").write_text(
+        "[run]\ncore = ctrace\nplugins = hy_coverage\nsource = .\nomit = extra.hy\n",
+        encoding="utf-8",
+    )
+
+    data = _coverage_json(tmp_path, "omit", clear_cache=True)
+
+    assert [name for name in data["files"] if name.endswith("sample.hy")]
+    assert not [name for name in data["files"] if name.endswith("extra.hy")]
+
+
+def test_compile_time_lines_of_an_imported_helper_stay_out(tmp_path):
+    helper = """(eval-and-compile
+  (defn expansion-only []
+    (+ 1 2)))  ; marker-expansion-only
+
+(defn at-runtime []
+  (+ 3 4))  ; marker-at-runtime
+"""
+    sample = """(eval-and-compile
+  (import helpers))
+
+(defmacro use-helper []
+  (helpers.expansion-only)
+  None)
+
+(use-helper)
+
+(defn runtime []
+  (helpers.at-runtime))
+"""
+    (tmp_path / "helpers.hy").write_text(helper, encoding="utf-8")
+    (tmp_path / "sample.hy").write_text(sample, encoding="utf-8")
+    (tmp_path / "run.py").write_text(
+        "import hy\nimport sample\nsample.runtime()\n", encoding="utf-8"
+    )
+    (tmp_path / ".coveragerc").write_text(
+        "[run]\ncore = ctrace\nplugins = hy_coverage\nsource = .\n",
+        encoding="utf-8",
+    )
+
+    data = _coverage_json(tmp_path, "helper", clear_cache=True)
+    report = next(
+        entry for name, entry in data["files"].items() if name.endswith("helpers.hy")
+    )
+
+    assert _denominator(report) == {_line(helper, "marker-at-runtime")}
+    assert _line(helper, "marker-expansion-only") not in _denominator(report)
 
 
 def test_hy_coverage_with_cache_created_before_plugin(tmp_path):

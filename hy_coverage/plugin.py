@@ -7,16 +7,18 @@ import sys
 import types
 import uuid
 
-from coverage import CoverageData
+from coverage import Coverage, CoverageData
+from coverage.exceptions import DataError, NotPython
 from coverage.plugin import CoveragePlugin, FileReporter, FileTracer
-
 from hy import read_many
 from hy.compiler import hy_compile
 
 from .context import expansion_active, install_hooks
 
-
-COMPILE_TIME_CONTEXT = "hy-compile-time"
+# 展开期执行的行记在另一个键下, 不用 dynamic context: 切 context 会立刻写盘, 而
+# 并行跑测试时各进程启动都按通配删数据文件, 先启动者手持已删文件的连接, 写盘便
+# 撞空库。
+COMPILE_TIME_SUFFIX = "::compile-time"
 
 _UNCONDITIONAL_JUMPS = frozenset(
     {
@@ -30,12 +32,39 @@ _RETURN_OPS = frozenset({"RAISE_VARARGS", "RERAISE", "RETURN_CONST", "RETURN_VAL
 _SKIPPED_OPS = frozenset({"RESUME", "RETURN_GENERATOR"})
 
 
+def _split_compile_time(filename):
+    if filename.endswith(COMPILE_TIME_SUFFIX):
+        return filename[: -len(COMPILE_TIME_SUFFIX)], True
+    return filename, False
+
+
 class HyFileTracer(FileTracer):
     def __init__(self, filename):
         self.filename = filename
+        self._measured = None
 
     def source_filename(self):
         return self.filename
+
+    def has_dynamic_source_filename(self):
+        return True
+
+    def dynamic_source_filename(self, filename, frame):
+        # 报了动态名, coverage 就跳过 include / source / omit 等全部判定, 这里按
+        # InOrOut 的判据补问一遍, 不在插件里重建第二份; 返回 None 即要求这个帧不测。
+        # 结论按文件缓存: coverage 的 should_trace 结果本就按文件名缓存在
+        # ctracer 的 should_trace_cache 里, 而这个函数每进一个函数帧就被问一次。
+        if self._measured is None:
+            inorout = getattr(Coverage.current(), "_inorout", None)
+            if inorout is not None:
+                self._measured = not inorout.check_include_omit_etc(
+                    self.filename, frame
+                )
+        if self._measured is False:
+            return None
+        return (
+            self.filename + COMPILE_TIME_SUFFIX if expansion_active() else self.filename
+        )
 
 
 class HyFileReporter(FileReporter):
@@ -50,13 +79,16 @@ class HyFileReporter(FileReporter):
             executable_lines, compile_time_lines, arcs = _forced_measurement(
                 self.filename, source
             )
-            runtime_lines = _runtime_lines(self.filename, self.data_file)
-            lines = executable_lines - (compile_time_lines - runtime_lines)
+            observed = _observed_lines(self.data_file, self.filename)
+            compile_only = (
+                _observed_lines(self.data_file, self.filename + COMPILE_TIME_SUFFIX)
+                | compile_time_lines
+            ) - observed
+            lines = executable_lines - compile_only
             arcs = {
                 arc
                 for arc in arcs
-                if (arc[0] == -1 or arc[0] in lines)
-                and (arc[1] == -1 or arc[1] in lines)
+                if (arc[0] < 0 or arc[0] in lines) and (arc[1] < 0 or arc[1] in lines)
             }
             self._measurement = lines, arcs
         return self._measurement
@@ -90,12 +122,20 @@ class HyCoveragePlugin(CoveragePlugin):
         return None
 
     def file_reporter(self, filename):
-        return HyFileReporter(filename, self.data_file)
+        base, compile_time = _split_compile_time(filename)
+        if compile_time:
+            return CompileTimeReporter(filename)
+        return HyFileReporter(base, self.data_file)
 
-    def dynamic_context(self, frame):
-        if expansion_active():
-            return COMPILE_TIME_CONTEXT
-        return None
+
+class CompileTimeReporter(FileReporter):
+    """编译期键下的记录 — 不进报告, 只供常规键算出哪些行只跑在编译期。"""
+
+    def lines(self):
+        raise NotPython(f"{self.filename} 只跑在宏展开期")
+
+    def should_be_python(self):
+        return False
 
 
 def coverage_init(reg, options):
@@ -103,18 +143,16 @@ def coverage_init(reg, options):
     plugin = HyCoveragePlugin()
     reg.add_configurer(plugin)
     reg.add_file_tracer(plugin)
-    reg.add_dynamic_context(plugin)
 
 
-def _runtime_lines(filename, data_file):
-    data = CoverageData(data_file, read_only=True)
-    data.read()
-    contexts = data.contexts_by_lineno(filename)
-    return {
-        line
-        for line, line_contexts in contexts.items()
-        if any(context != COMPILE_TIME_CONTEXT for context in line_contexts)
-    }
+def _observed_lines(data_file, key):
+    try:
+        data = CoverageData(data_file, read_only=True)
+        data.read()
+        lines = data.lines(key)
+    except (DataError, OSError):
+        return set()
+    return set(lines or ())
 
 
 def _forced_measurement(filename, source):
@@ -170,6 +208,9 @@ def _code_arcs(code, lines):
         (start, line) for start, line in dis.findlinestarts(code) if line is not None
     )
     instructions = list(dis.get_instructions(code))
+    # 出入函数的弧用 -co_firstlineno 作伪行号, 这是 coverage 的 tracer 写进数据文件
+    # 的约定 (实测弧形如 (-44, 44) 与 (44, -44))。
+    exit_line = -code.co_firstlineno
 
     def line_at(offset):
         line = None
@@ -190,7 +231,7 @@ def _code_arcs(code, lines):
             first_line = line
             break
     if first_line is not None:
-        arcs.add((-1, first_line))
+        arcs.add((exit_line, first_line))
 
     for index, instruction in enumerate(instructions):
         if instruction.opname in _SKIPPED_OPS:
@@ -198,14 +239,21 @@ def _code_arcs(code, lines):
         current = line_at(instruction.offset)
         if current is None or current <= 0 or current not in lines:
             continue
-        next_instruction = instructions[index + 1] if index + 1 < len(instructions) else None
+        next_instruction = (
+            instructions[index + 1] if index + 1 < len(instructions) else None
+        )
         next_line = line_at(next_instruction.offset) if next_instruction else None
         if instruction.opname in _RETURN_OPS:
-            arcs.add((current, -1))
+            arcs.add((current, exit_line))
             continue
         if instruction.opcode in dis.hasjabs or instruction.opcode in dis.hasjrel:
             target = line_at(instruction.argval)
-            if target is not None and target > 0 and target in lines and target != current:
+            if (
+                target is not None
+                and target > 0
+                and target in lines
+                and target != current
+            ):
                 arcs.add((current, target))
             if (
                 instruction.opname not in _UNCONDITIONAL_JUMPS
