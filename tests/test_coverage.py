@@ -318,3 +318,37 @@ def test_hy_coverage_with_cache_created_before_plugin(tmp_path):
     assert markers["shared_macro"] not in denominator
     assert markers["shared_helper"] in denominator
     assert markers["runtime_shared"] in denominator
+
+
+def test_try_except_both_branches_are_fully_covered(tmp_path):
+    # Hy 的 try/except 编译出带异常表的字节码; 无行跳板 (PUSH_EXC_INFO 等) 若被
+    # 按「最后一个行起点」归行, 会造出 (try 行, except 体行) 这条实际走不到的弧,
+    # 于是两路都跑到仍报 partial。RERAISE 是异常表的清理跳板, 不是源语句。
+    source = """(defn guard [x]
+  (try
+    (getattr x "shape" None)  ; marker-try-body
+    (except [error Exception]
+      None)))  ; marker-except-body
+
+
+(defclass Broken []
+  (defn __getattr__ [self name]
+    (raise (RuntimeError "无形状"))))
+
+
+(guard Broken)
+(guard 1)
+"""
+    (tmp_path / "sample.hy").write_text(source, encoding="utf-8")
+    (tmp_path / "run.py").write_text("import hy\nimport sample\n", encoding="utf-8")
+    (tmp_path / ".coveragerc").write_text(
+        "[run]\nbranch = true\ncore = ctrace\nplugins = hy_coverage\nsource = .\n",
+        encoding="utf-8",
+    )
+
+    report = _run_coverage(tmp_path, "except", clear_cache=True)
+
+    assert report["summary"]["num_branches"] > 0
+    assert report["missing_branches"] == []
+    assert _line(source, "marker-try-body") in _denominator(report)
+    assert _line(source, "marker-except-body") in _denominator(report)

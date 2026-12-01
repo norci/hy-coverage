@@ -28,8 +28,10 @@ _UNCONDITIONAL_JUMPS = frozenset(
         "JUMP_FORWARD",
     }
 )
-_RETURN_OPS = frozenset({"RAISE_VARARGS", "RERAISE", "RETURN_CONST", "RETURN_VALUE"})
-_SKIPPED_OPS = frozenset({"RESUME", "RETURN_GENERATOR"})
+# RERAISE 是异常表的清理跳板, 不是源语句; 当返回算子会给 except 体声明一条
+# 「向函数外出」的弧, 而 coverage 永不记为走过, 分支行因此恒缺一条。
+_RETURN_OPS = frozenset({"RAISE_VARARGS", "RETURN_CONST", "RETURN_VALUE"})
+_SKIPPED_OPS = frozenset({"RESUME", "RETURN_GENERATOR", "RERAISE"})
 
 
 def _split_compile_time(filename):
@@ -79,15 +81,17 @@ class HyFileReporter(FileReporter):
             executable_lines, compile_time_lines, arcs = _forced_measurement(
                 self.filename, source
             )
-            observed = _observed_lines(self.data_file, self.filename)
-            compile_only = (
-                _observed_lines(self.data_file, self.filename + COMPILE_TIME_SUFFIX)
-                | compile_time_lines
-            ) - observed
+            observed, _ = _observed(self.data_file, self.filename)
+            compile_lines, compile_arcs = _observed(
+                self.data_file, self.filename + COMPILE_TIME_SUFFIX
+            )
+            compile_only = (compile_lines | compile_time_lines) - observed
             lines = executable_lines - compile_only
+            # 同一行可能既在运行期又在展开期执行 (defreader 的进出弧只在展开期发生),
+            # 弧取两侧之并, 否则那一行恒缺一条实际走到的分支。
             arcs = {
                 arc
-                for arc in arcs
+                for arc in arcs | compile_arcs
                 if (arc[0] < 0 or arc[0] in lines) and (arc[1] < 0 or arc[1] in lines)
             }
             self._measurement = lines, arcs
@@ -145,14 +149,14 @@ def coverage_init(reg, options):
     reg.add_file_tracer(plugin)
 
 
-def _observed_lines(data_file, key):
+def _observed(data_file, key):
+    """键下的已执行行与已执行弧 — 无数据文件即两者皆空"""
     try:
         data = CoverageData(data_file, read_only=True)
         data.read()
-        lines = data.lines(key)
+        return set(data.lines(key) or ()), set(data.arcs(key) or ())
     except (DataError, OSError):
-        return set()
-    return set(lines or ())
+        return set(), set()
 
 
 def _forced_measurement(filename, source):
@@ -204,75 +208,50 @@ def _forced_measurement(filename, source):
 
 
 def _code_arcs(code, lines):
-    line_starts = sorted(
-        (start, line) for start, line in dis.findlinestarts(code) if line is not None
-    )
-    instructions = list(dis.get_instructions(code))
     # 出入函数的弧用 -co_firstlineno 作伪行号, 这是 coverage 的 tracer 写进数据文件
     # 的约定 (实测弧形如 (-44, 44) 与 (44, -44))。
     exit_line = -code.co_firstlineno
+    instructions = list(dis.get_instructions(code))
+    index_of = {instruction.offset: index for index, instruction in enumerate(instructions)}
+    # co_lines() 给每条指令的精确行区间; 异常表跳板与清理代码没有行, 归 None。
+    # findlinestarts 只有行起点, 按「最后一个不大于该偏移的起点」推行会把无行指令
+    # 错归到上一行, 于是造出 (try 行, except 体行) 这种实际走不到的弧。
+    span = {}
+    for start, end, line in code.co_lines():
+        span.update({offset: line for offset in range(start, end)})
+    own = [span.get(instruction.offset) for instruction in instructions]
+    known = [
+        line if line is not None and 0 < line and line in lines else None
+        for line in own
+    ]
+    # reach[i]: 第 i 条指令所属行; 落在无行区段时取其后第一条有行的指令
+    reach = [None] * len(known)
+    for index in reversed(range(len(known))):
+        after = reach[index + 1] if index + 1 < len(known) else None
+        reach[index] = known[index] or after
 
-    def line_at(offset):
-        line = None
-        for start, candidate in line_starts:
-            if start > offset:
-                break
-            if candidate is not None:
-                line = candidate
-        return line
+    def line_at(index):
+        return reach[index] if 0 <= index < len(instructions) else None
 
     arcs = set()
-    first_line = None
-    for instruction in instructions:
-        if instruction.opname in _SKIPPED_OPS:
-            continue
-        line = line_at(instruction.offset)
-        if line is not None and line > 0 and line in lines:
-            first_line = line
-            break
-    if first_line is not None:
-        arcs.add((exit_line, first_line))
-
+    if line_at(0) is not None:
+        arcs.add((exit_line, line_at(0)))
     for index, instruction in enumerate(instructions):
-        if instruction.opname in _SKIPPED_OPS:
+        current = line_at(index) if own[index] is not None else None
+        if current is None or instruction.opname in _SKIPPED_OPS:
             continue
-        current = line_at(instruction.offset)
-        if current is None or current <= 0 or current not in lines:
-            continue
-        next_instruction = (
-            instructions[index + 1] if index + 1 < len(instructions) else None
-        )
-        next_line = line_at(next_instruction.offset) if next_instruction else None
         if instruction.opname in _RETURN_OPS:
             arcs.add((current, exit_line))
             continue
         if instruction.opcode in dis.hasjabs or instruction.opcode in dis.hasjrel:
-            target = line_at(instruction.argval)
-            if (
-                target is not None
-                and target > 0
-                and target in lines
-                and target != current
-            ):
+            target = line_at(index_of[instruction.argval])
+            if target is not None and target != current:
                 arcs.add((current, target))
-            if (
-                instruction.opname not in _UNCONDITIONAL_JUMPS
-                and next_instruction is not None
-                and next_line is not None
-                and next_line > 0
-                and next_line in lines
-                and next_line != current
-            ):
-                arcs.add((current, next_line))
-            continue
-        if (
-            next_instruction is not None
-            and next_line is not None
-            and next_line > 0
-            and next_line in lines
-            and next_line != current
-        ):
-            arcs.add((current, next_line))
+            if instruction.opname in _UNCONDITIONAL_JUMPS:
+                continue
+        following = line_at(index + 1)
+        if following is not None and following != current:
+            arcs.add((current, following))
     return arcs
 
 
